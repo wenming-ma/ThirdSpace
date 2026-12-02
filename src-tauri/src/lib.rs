@@ -1,11 +1,14 @@
 mod config;
 mod openrouter;
 mod prompt;
+mod toast;
+mod translations;
+
+use toast::{show_toast, show_translation_toast};
 
 use config::Config;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -17,37 +20,21 @@ pub struct ModelInfo {
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tracing::{debug, error, info, Instrument};
 
-const TOAST_DURATION_MS: u64 = 2200;
 const LOG_RETENTION_DAYS: u64 = 14;
 const LOG_FILE_PREFIX: &str = "thirdspace.log";
 const DEFAULT_LOG_FILTER: &str = "info,tauri=warn,reqwest=warn,hyper=warn";
 
-static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_request_id() -> u64 {
-    REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-fn urlencoding(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-            ' ' => "%20".to_string(),
-            _ => format!("%{:02X}", c as u8),
-        })
-        .collect()
-}
-
 pub struct AppState {
+    pub client: reqwest::Client,
     pub config: Mutex<Config>,
-    pub translate_in_flight: Mutex<bool>,
+    translations: translations::Translations,
     pub current_shortcut: Mutex<Option<Shortcut>>,
     pub models_cache: Mutex<Option<Vec<ModelInfo>>>,
 }
@@ -145,7 +132,7 @@ async fn fetch_models(state: tauri::State<'_, AppState>) -> Result<Vec<ModelInfo
     }
 
     // Fetch from OpenRouter
-    let models = openrouter::fetch_models(&api_key)
+    let models = openrouter::fetch_models(&state.client, &api_key)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -160,43 +147,48 @@ async fn fetch_models(state: tauri::State<'_, AppState>) -> Result<Vec<ModelInfo
 }
 
 #[tauri::command]
-async fn translate(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    {
-        let in_flight = state.translate_in_flight.lock().unwrap();
-        if *in_flight {
-            debug!("Translation requested while busy");
-            show_toast(&app, "error", "Busy");
-            return Err("Translation already in progress".to_string());
-        }
+async fn translate(app: AppHandle) -> Result<(), String> {
+    translation_task(app).await
+}
+
+// Register the trigger and snapshot its input before scheduling any network work.
+fn translation_task(app: AppHandle) -> impl std::future::Future<Output = Result<(), String>> {
+    let state = app.state::<AppState>();
+    let request = state.translations.start();
+    let input = app.clipboard().read_text().map_err(|e| e.to_string());
+    let config = state.config.lock().unwrap().clone();
+    run_translation(app, request, config, input)
+}
+
+async fn run_translation(
+    app: AppHandle,
+    mut request: translations::Request,
+    config: Config,
+    input: Result<String, String>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let request_id = request.id;
+    if !state.translations.is_current(request_id) {
+        return Ok(());
     }
-
-    // Read clipboard
-    let input = app
-        .clipboard()
-        .read_text()
-        .map_err(|e| {
-            error!(error = %e, "Clipboard read failed");
-            show_toast(&app, "error", "Clipboard failed");
-            e.to_string()
-        })?;
-
+    let input = input.map_err(|e| {
+        error!(request_id, error = %e, "Clipboard read failed");
+        show_translation_toast(&app, request_id, "error", "Clipboard failed");
+        e
+    })?;
     if input.trim().is_empty() {
         debug!("Clipboard was empty");
-        show_toast(&app, "error", "Clipboard empty");
+        show_translation_toast(&app, request_id, "error", "Clipboard empty");
         return Err("Clipboard is empty".to_string());
     }
 
-    let config = state.config.lock().unwrap().clone();
     if config.target_language.trim().is_empty() {
         debug!("Missing target language");
-        show_toast(&app, "error", "Missing language");
+        show_translation_toast(&app, request_id, "error", "Missing language");
         return Err("Target language not set".to_string());
     }
 
-    // Mark as in-flight
-    *state.translate_in_flight.lock().unwrap() = true;
-    show_toast(&app, "processing", "");
-    let request_id = next_request_id();
+    show_translation_toast(&app, request_id, "processing", "");
     let span = tracing::info_span!(
         "translation",
         request_id,
@@ -209,100 +201,43 @@ async fn translate(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<
         info!("Translation triggered");
     });
 
-    let result = openrouter::translate(&config, &input)
+    let result = request
+        .until_superseded(openrouter::translate(&state.client, &config, &input))
         .instrument(span.clone())
         .await;
-
-    // Mark as complete
-    *state.translate_in_flight.lock().unwrap() = false;
+    let Some(result) = result else {
+        span.in_scope(|| info!("Translation superseded"));
+        return Ok(());
+    };
 
     span.in_scope(|| match result {
         Ok(translated) => {
-            app.clipboard()
-                .write_text(&translated)
-                .map_err(|e| {
-                    error!(error = %e, "Clipboard write failed");
-                    show_toast(&app, "error", "Clipboard failed");
-                    e.to_string()
-                })?;
+            let Some(written) = state
+                .translations
+                .commit(request_id, || app.clipboard().write_text(&translated))
+            else {
+                info!("Translation superseded before clipboard update");
+                return Ok(());
+            };
+            written.map_err(|e| {
+                error!(error = %e, "Clipboard write failed");
+                show_translation_toast(&app, request_id, "error", "Clipboard failed");
+                e.to_string()
+            })?;
             info!(translated_len = translated.len(), "Translation applied");
-            show_toast(&app, "success", "");
+            show_translation_toast(&app, request_id, "success", "");
             Ok(())
         }
         Err(e) => {
-            error!(error = %e, "Translation failed");
-            show_toast(&app, "error", "");
+            if !state.translations.is_current(request_id) {
+                info!("Translation superseded");
+                return Ok(());
+            }
+            error!(error = %format_args!("{e:#}"), "Translation failed");
+            show_translation_toast(&app, request_id, "error", "");
             Err(e.to_string())
         }
     })
-}
-
-fn show_toast(app: &AppHandle, kind: &str, title: &str) {
-    const TOAST_WIDTH: f64 = 200.0;
-    const TOAST_HEIGHT: f64 = 56.0;
-    const MARGIN: f64 = 16.0;
-    const TASKBAR_HEIGHT: f64 = 48.0;
-
-    // Create or get toast window
-    let (toast, is_new) = match app.get_webview_window("toast") {
-        Some(w) => (w, false),
-        None => {
-            // Pass initial state via URL query params
-            let url = format!("toast.html?kind={}&title={}", kind, urlencoding(title));
-            match WebviewWindowBuilder::new(app, "toast", WebviewUrl::App(url.into()))
-                .title("Toast")
-                .decorations(false)
-                .transparent(true)
-                .shadow(false)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .inner_size(TOAST_WIDTH, TOAST_HEIGHT)
-                .visible(false)
-                .build()
-            {
-                Ok(w) => (w, true),
-                Err(e) => {
-                    error!(error = %e, "Failed to create toast window");
-                    return;
-                }
-            }
-        }
-    };
-
-    // Position toast at bottom-right corner
-    if let Some(monitor) = toast.primary_monitor().ok().flatten() {
-        let screen_size = monitor.size();
-        let scale = monitor.scale_factor();
-        let screen_w = screen_size.width as f64 / scale;
-        let screen_h = screen_size.height as f64 / scale;
-        let x = screen_w - TOAST_WIDTH - MARGIN;
-        let y = screen_h - TOAST_HEIGHT - MARGIN - TASKBAR_HEIGHT;
-        let _ = toast.set_position(tauri::PhysicalPosition::new(
-            (x * scale) as i32,
-            (y * scale) as i32,
-        ));
-    }
-
-    // Update toast content via event (only for existing windows)
-    if !is_new {
-        let _ = toast.emit("update-toast", serde_json::json!({
-            "kind": kind,
-            "title": title
-        }));
-    }
-
-    // Show toast
-    let _ = toast.show();
-
-    // Schedule hide after duration
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(TOAST_DURATION_MS));
-        if let Some(toast) = app_handle.get_webview_window("toast") {
-            let _ = toast.hide();
-        }
-    });
 }
 
 fn open_settings(app: &AppHandle) {
@@ -577,19 +512,16 @@ pub fn run() {
                             guard.as_ref().map_or(false, |current| shortcut == current)
                         };
                         if is_our_shortcut {
-                            let app = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let state = app.state::<AppState>();
-                                let _ = translate(app.clone(), state).await;
-                            });
+                            tauri::async_runtime::spawn(translation_task(app.clone()));
                         }
                     }
                 })
                 .build(),
         )
         .manage(AppState {
+            client: reqwest::Client::new(),
             config: Mutex::new(config),
-            translate_in_flight: Mutex::new(false),
+            translations: translations::Translations::default(),
             current_shortcut: Mutex::new(None),
             models_cache: Mutex::new(None),
         })
@@ -606,11 +538,7 @@ pub fn run() {
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "translate" => {
-                        let app = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let state = app.state::<AppState>();
-                            let _ = translate(app.clone(), state).await;
-                        });
+                        tauri::async_runtime::spawn(translation_task(app.clone()));
                     }
                     "settings" => {
                         open_settings(app);

@@ -28,6 +28,9 @@ Download the latest `.msi` installer from [Releases](https://github.com/wenming-
 2. Press `Ctrl+Alt+T` (or use the tray menu)
 3. Translation appears as a toast notification and is copied to clipboard
 
+Press the shortcut again while a translation is running to translate the current clipboard
+immediately. Only the latest request can update the clipboard or show its result.
+
 ## Configuration
 
 Right-click the system tray icon and select **Settings** to configure:

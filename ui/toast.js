@@ -32,5 +32,5 @@ if (initialKind) {
 if (window.__TAURI__) {
     window.__TAURI__.event.listen('update-toast', (event) => {
         update(event.payload.kind, event.payload.title);
-    });
+    }).then(() => window.__TAURI__.event.emit("toast-ready"));
 }

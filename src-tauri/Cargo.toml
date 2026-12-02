@@ -1,6 +1,6 @@
 [package]
 name = "thirdspace"
-version = "0.2.0"
+version = "0.2.1"
 description = "AI-powered clipboard translation utility"
 authors = ["thirdspace"]
 edition = "2021"
